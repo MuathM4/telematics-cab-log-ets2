@@ -23,20 +23,46 @@ function buildTripId(payload) {
   return `${src}-to-${dst}-${datePart}-${rand}`;
 }
 
+function clampString(val, maxLen) {
+  return String(val || '').trim().slice(0, maxLen);
+}
+
+function clampNumber(val, min, max, fallback = 0) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
 function normalizeDeductions(raw) {
   const out = {};
   for (const key of DEDUCTION_TYPES) {
     const entry = raw?.[key] || {};
     out[key] = {
-      count: Math.max(0, Math.min(10000, Math.round(Number(entry.count) || 0))),
-      points: Math.round(Math.max(0, Math.min(100, Number(entry.points) || 0)) * 10) / 10
+      count: Math.round(clampNumber(entry.count, 0, 10000, 0)),
+      points: Math.round(clampNumber(entry.points, 0, 1000, 0) * 10) / 10
     };
   }
   return out;
 }
 
-function clampString(val, maxLen) {
-  return String(val || '').trim().slice(0, maxLen);
+function sanitizeTimeline(rawTimeline) {
+  return rawTimeline.map((pt) => ({
+    minute: Math.round(clampNumber(pt?.minute, 0, 10080, 0) * 100) / 100,
+    score: Math.round(clampNumber(pt?.score, 0, 100, 100) * 10) / 10,
+    speed_kmh: Math.round(clampNumber(pt?.speed_kmh, 0, 300, 0) * 10) / 10
+  }));
+}
+
+function sanitizeEvents(rawEvents) {
+  return rawEvents.map((ev) => ({
+    minute: Math.round(clampNumber(ev?.minute, 0, 10080, 0)),
+    second: Math.round(clampNumber(ev?.second, 0, 604800, 0)),
+    type: DEDUCTION_TYPES.includes(ev?.type) ? ev.type : 'impact',
+    deduction: Math.round(clampNumber(ev?.deduction, 0, 100, 0) * 10) / 10,
+    speed_kmh: Math.round(clampNumber(ev?.speed_kmh, 0, 300, 0) * 10) / 10,
+    value: Math.round(clampNumber(ev?.value, -100, 1000, 0) * 1000) / 1000,
+    detail: clampString(ev?.detail, 120)
+  }));
 }
 
 function validateTripPayload(body) {
@@ -87,6 +113,11 @@ function createRateLimiter({ windowMs = 60_000, max = 30 } = {}) {
   const hits = new Map();
   return (req, res, next) => {
     const now = Date.now();
+    if (hits.size > 1000) {
+      for (const [k, v] of hits.entries()) {
+        if (now > v.resetAt) hits.delete(k);
+      }
+    }
     const key = req.ip || 'local';
     const entry = hits.get(key);
     if (!entry || now > entry.resetAt) {
@@ -101,9 +132,17 @@ function createRateLimiter({ windowMs = 60_000, max = 30 } = {}) {
   };
 }
 
-export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webDistDir = '' } = {}) {
+export function createApp({
+  db,
+  apiKey = process.env.CAB_LOG_API_KEY || '',
+  requireKeyAlways = false,
+  webDistDir = ''
+} = {}) {
   const app = express();
   app.disable('x-powered-by');
+  if (process.env.TRUST_PROXY === 'true') {
+    app.set('trust proxy', 1);
+  }
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -111,7 +150,7 @@ export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webD
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self';"
+      "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none';"
     );
     next();
   });
@@ -122,7 +161,12 @@ export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webD
   const writeLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
 
   const requireWriteAuth = (req, res, next) => {
-    if (!apiKey) return next();
+    if (!apiKey) {
+      if (requireKeyAlways) {
+        return res.status(403).json({ error: 'Write endpoints disabled without API key.' });
+      }
+      return next();
+    }
     const provided = req.get('x-api-key') || '';
     if (!safeCompareKey(provided, apiKey)) {
       return res.status(401).json({ error: 'Unauthorized.' });
@@ -160,10 +204,12 @@ export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webD
       return res.status(400).json({ error });
     }
 
-    const rawId = typeof req.body.id === 'string' && req.body.id.trim()
+    let id = typeof req.body.id === 'string' && req.body.id.trim()
       ? sanitizeSlugPart(req.body.id.trim())
       : '';
-    const id = rawId || buildTripId(req.body);
+    if (!id || db.prepare('SELECT 1 FROM trips WHERE id = ?').get(id)) {
+      id = buildTripId(req.body);
+    }
 
     const createdAt = typeof req.body.created_at === 'string' && !Number.isNaN(Date.parse(req.body.created_at))
       ? new Date(req.body.created_at).toISOString()
@@ -174,6 +220,8 @@ export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webD
       : null;
 
     const deductions = normalizeDeductions(req.body.deductions);
+    const timeline = sanitizeTimeline(req.body.timeline);
+    const events = sanitizeEvents(req.body.events);
 
     const insert = db.prepare(`
       INSERT INTO trips (
@@ -201,15 +249,15 @@ export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webD
       Number(req.body.distance_km),
       Math.round(Number(req.body.duration_seconds)),
       Number(req.body.final_score),
-      Math.round(Number(req.body.longest_clean_streak_seconds) || 0),
-      Number(req.body.longest_clean_streak_km) || 0,
-      worst ? Math.round(Number(worst.minute) || 0) : null,
-      worst?.type ? clampString(worst.type, 40) : null,
-      worst ? Number(worst.deduction) || 0 : null,
+      Math.round(clampNumber(req.body.longest_clean_streak_seconds, 0, 604800, 0)),
+      clampNumber(req.body.longest_clean_streak_km, 0, 100000, 0),
+      worst ? Math.round(clampNumber(worst.minute, 0, 10080, 0)) : null,
+      worst?.type && DEDUCTION_TYPES.includes(worst.type) ? worst.type : null,
+      worst ? clampNumber(worst.deduction, 0, 100, 0) : null,
       worst?.detail ? clampString(worst.detail, 120) : null,
       JSON.stringify(deductions),
-      JSON.stringify(req.body.timeline),
-      JSON.stringify(req.body.events),
+      JSON.stringify(timeline),
+      JSON.stringify(events),
       0
     );
 
@@ -232,6 +280,13 @@ export function createApp({ db, apiKey = process.env.CAB_LOG_API_KEY || '', webD
       res.sendFile(path.join(webDistDir, 'index.html'));
     });
   }
+
+  app.use((err, _req, res, _next) => {
+    if (err?.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Invalid JSON payload.' });
+    }
+    return res.status(500).json({ error: 'Internal server error.' });
+  });
 
   return app;
 }

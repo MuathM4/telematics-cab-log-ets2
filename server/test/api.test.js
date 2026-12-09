@@ -161,9 +161,45 @@ test('Write endpoints enforce optional API key', async () => {
         'Content-Type': 'application/json',
         'x-api-key': 'secret-cab-key'
       },
-      body: JSON.stringify(makeSampleTrip())
+      body: JSON.stringify(makeSampleTrip({ id: 'fixed-trip-id' }))
     });
     assert.equal(auth.status, 201);
+
+    // Duplicate ID should not crash with 500
+    const dup = await fetch(`${srv.baseUrl}/api/trips`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': 'secret-cab-key'
+      },
+      body: JSON.stringify(makeSampleTrip({ id: 'fixed-trip-id' }))
+    });
+    assert.equal(dup.status, 201);
+
+    // Malformed JSON returns 400 without stack trace
+    const badJson = await fetch(`${srv.baseUrl}/api/trips`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': 'secret-cab-key'
+      },
+      body: '{not-valid-json'
+    });
+    assert.equal(badJson.status, 400);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Public bind without API key blocks writes cleanly', async () => {
+  const srv = await startTestServer({ apiKey: '', requireKeyAlways: true });
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/trips`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(makeSampleTrip())
+    });
+    assert.equal(res.status, 403);
   } finally {
     await srv.close();
   }

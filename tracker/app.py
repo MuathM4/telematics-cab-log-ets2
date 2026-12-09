@@ -13,6 +13,7 @@ from scorer import G_ACCEL, SmoothDriveScorer, TelemetrySample, effective_speed_
 from scs_telemetry import SCSTelemetryReader
 from uploader import upload_trip
 
+VK_SHIFT = 0x10
 VK_F8 = 0x77
 VK_F9 = 0x78
 POLL_INTERVAL_MS = 100
@@ -27,7 +28,6 @@ THEME_NORMAL = {
     "dim": "#66758a",
     "ring": "#263345",
     "axis": "#1e293b",
-    "hidden_fg": "#18202b",
 }
 
 THEME_SPEEDING = {
@@ -40,7 +40,18 @@ THEME_SPEEDING = {
     "dim": "#fca5a5",
     "ring": "#b91c1c",
     "axis": "#991b1b",
-    "hidden_fg": "#5c1414",
+}
+
+THEME_FLASH_START = {
+    "bg": "#064e3b",
+    "card": "#065f46",
+    "card_border": "#10b981",
+    "status_bg": "#047857",
+    "text": "#ecfdf5",
+    "muted": "#a7f3d0",
+    "dim": "#6ee7b7",
+    "ring": "#10b981",
+    "axis": "#059669",
 }
 
 
@@ -65,7 +76,8 @@ class CabLogApp:
         self.last_sample: Optional[TelemetrySample] = None
         self.f8_was_down = False
         self.f9_was_down = False
-        self._is_speeding_alert = False
+        self._active_theme_name = "normal"
+        self._flash_until = 0.0
 
         self.root = tk.Tk()
         self.root.title("Telematics Cab Log")
@@ -138,7 +150,7 @@ class CabLogApp:
 
         self.speed_label = tk.Label(
             self.left_col,
-            text="Speed: 0 / -- km/h",
+            text="Speed: 0 / 85 km/h",
             bg=THEME_NORMAL["card"],
             fg=THEME_NORMAL["muted"],
             font=("Consolas", 9, "bold"),
@@ -180,7 +192,6 @@ class CabLogApp:
 
         self._draw_polar_gauge(0.0, 0.0, THEME_NORMAL)
 
-        # Controls: F8 Start/Finish + F9 Pause/Resume
         self.controls = tk.Frame(self.root, bg=THEME_NORMAL["bg"])
         self.controls.pack(fill="x", **pad)
 
@@ -214,7 +225,6 @@ class CabLogApp:
         )
         self.pause_btn.pack(fill="x")
 
-        # Footer with discreet hidden Undo button
         self.footer = tk.Frame(self.root, bg=THEME_NORMAL["bg"])
         self.footer.pack(fill="x", pady=(10, 0), **pad)
 
@@ -227,24 +237,6 @@ class CabLogApp:
         )
         self.info_label.pack(side="left")
 
-        self.rewind_btn = tk.Button(
-            self.footer,
-            text="↺",
-            command=self.rewind_trip,
-            bg=THEME_NORMAL["bg"],
-            fg=THEME_NORMAL["hidden_fg"],
-            activebackground=THEME_NORMAL["bg"],
-            activeforeground=THEME_NORMAL["dim"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            font=("Segoe UI", 8),
-            padx=4,
-            pady=0,
-            cursor="arrow",
-        )
-        self.rewind_btn.pack(side="right")
-
     def _draw_polar_gauge(self, gx: float, gz: float, theme: dict) -> None:
         c = self.g_canvas
         c.delete("all")
@@ -252,10 +244,10 @@ class CabLogApp:
         cx = size / 2
         cy = size / 2
         max_r = size / 2 - 10
-        max_g = 0.45
+        max_g = 0.35
 
-        r_outer = max_r * (0.30 / max_g)
-        r_inner = max_r * (0.15 / max_g)
+        r_outer = max_r * (0.22 / max_g)
+        r_inner = max_r * (0.11 / max_g)
         c.create_oval(cx - max_r, cy - max_r, cx + max_r, cy + max_r, outline=theme["ring"], width=1.5)
         c.create_oval(cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer, outline=theme["ring"], dash=(2, 3))
         c.create_oval(cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner, outline=theme["ring"], dash=(2, 3))
@@ -274,33 +266,32 @@ class CabLogApp:
         px = cx + (gx * scale / max_g) * max_r
         py = cy - (gz * scale / max_g) * max_r
 
-        if mag >= 0.26:
+        if mag >= 0.20:
             dot_color = "#f43f5e"
-        elif mag >= 0.18:
+        elif mag >= 0.11:
             dot_color = "#f59e0b"
         else:
             dot_color = "#10b981"
 
         c.create_line(cx, cy, px, py, fill=dot_color, width=2)
         c.create_oval(px - 4.5, py - 4.5, px + 4.5, py + 4.5, fill=dot_color, outline="#ffffff", width=1)
-        self.g_readout.config(text=f"{mag:.2f} G", fg=dot_color if mag >= 0.18 else theme["muted"])
+        self.g_readout.config(text=f"{mag:.2f} G", fg=dot_color if mag >= 0.11 else theme["muted"])
 
-    def _apply_theme(self, speeding: bool) -> dict:
-        theme = THEME_SPEEDING if speeding else THEME_NORMAL
-        if speeding != self._is_speeding_alert:
-            self._is_speeding_alert = speeding
+    def _apply_theme(self, theme_name: str) -> dict:
+        themes = {
+            "normal": THEME_NORMAL,
+            "speeding": THEME_SPEEDING,
+            "flash": THEME_FLASH_START,
+        }
+        theme = themes[theme_name]
+        if theme_name != self._active_theme_name:
+            self._active_theme_name = theme_name
             self.root.configure(bg=theme["bg"])
             self.header.configure(bg=theme["bg"])
             self.title_label.configure(bg=theme["bg"], fg=theme["text"])
             self.controls.configure(bg=theme["bg"])
             self.footer.configure(bg=theme["bg"])
             self.info_label.configure(bg=theme["bg"])
-            self.rewind_btn.configure(
-                bg=theme["bg"],
-                fg=theme["hidden_fg"],
-                activebackground=theme["bg"],
-                activeforeground=theme["dim"],
-            )
             self.card.configure(bg=theme["card"], highlightbackground=theme["card_border"])
             self.card_inner.configure(bg=theme["card"])
             self.left_col.configure(bg=theme["card"])
@@ -312,6 +303,9 @@ class CabLogApp:
             self.g_canvas.configure(bg=theme["card"])
             self.g_readout.configure(bg=theme["card"])
         return theme
+
+    def _trigger_start_flash(self) -> None:
+        self._flash_until = time.monotonic() + 0.45
 
     def _schedule_tick(self) -> None:
         self._tick()
@@ -325,10 +319,13 @@ class CabLogApp:
         sample = self.reader.read()
         self.last_sample = sample
 
-        # Global hotkeys F8 (Start/Finish) & F9 (Pause/Resume)
+        # Global hotkeys: Shift+F8 (hidden Undo 30s), F8 (Start/Finish), F9 (Pause/Resume)
         f8_down = is_vk_pressed(VK_F8)
         if f8_down and not self.f8_was_down:
-            self.toggle_trip()
+            if is_vk_pressed(VK_SHIFT):
+                self.rewind_trip()
+            else:
+                self.toggle_trip()
         self.f8_was_down = f8_down
 
         f9_down = is_vk_pressed(VK_F9)
@@ -337,7 +334,7 @@ class CabLogApp:
         self.f9_was_down = f9_down
 
         if sample is None or not sample.sdk_active:
-            theme = self._apply_theme(False)
+            theme = self._apply_theme("flash" if now < self._flash_until else "normal")
             self._draw_polar_gauge(0.0, 0.0, theme)
             self._refresh_ui("Waiting for ETS2", theme["muted"], theme, sample)
             return
@@ -358,7 +355,14 @@ class CabLogApp:
             and not sample.game_paused
             and speed_kmh > eff_limit
         )
-        theme = self._apply_theme(is_speeding)
+
+        if now < self._flash_until:
+            theme_name = "flash"
+        elif is_speeding:
+            theme_name = "speeding"
+        else:
+            theme_name = "normal"
+        theme = self._apply_theme(theme_name)
 
         gx = sample.acc_x_mps2 / G_ACCEL
         gz = sample.acc_z_mps2 / G_ACCEL
@@ -387,7 +391,7 @@ class CabLogApp:
         speed_kmh = abs(sample.speed_mps) * 3.6 if sample else 0.0
         limit_kmh = max(0.0, sample.speed_limit_mps * 3.6) if sample else 0.0
         limit_txt = f"{int(round(limit_kmh))}" if limit_kmh > 0 else "85"
-        if self._is_speeding_alert:
+        if self._active_theme_name == "speeding":
             self.speed_label.config(
                 text=f"SPEED: {int(round(speed_kmh))} / {limit_txt} km/h (!)",
                 fg="#ffffff",
@@ -400,7 +404,7 @@ class CabLogApp:
 
         if self.scorer.active:
             score = self.scorer.score
-            if self._is_speeding_alert:
+            if self._active_theme_name == "speeding":
                 score_color = "#ffffff"
             else:
                 score_color = "#10b981" if score >= 95 else ("#f59e0b" if score >= 80 else "#f43f5e")
@@ -431,6 +435,7 @@ class CabLogApp:
                 self.info_label.config(text="Open ETS2 first before starting", fg="#f59e0b")
                 return
             self.scorer.start_trip(self.last_sample)
+            self._trigger_start_flash()
             self.info_label.config(text="Trip started — press F8 when done", fg="#10b981")
         else:
             self.finish_and_upload()
@@ -441,9 +446,9 @@ class CabLogApp:
         new_state = not self.scorer.manual_paused
         self.scorer.set_manual_paused(new_state, self.last_sample)
         if new_state:
-            self.info_label.config(text="Paused — safe to Load Save", fg="#f59e0b")
+            self.info_label.config(text="Recording paused", fg="#f59e0b")
         else:
-            self.info_label.config(text="Resumed", fg="#10b981")
+            self.info_label.config(text="Recording resumed", fg="#10b981")
 
     def rewind_trip(self) -> None:
         if not self.scorer.active:
@@ -457,7 +462,8 @@ class CabLogApp:
         report = self.scorer.build_report()
         ok, info = upload_trip(report, api_base_url=self.api_url, api_key=self.api_key)
         self.scorer.reset()
-        self._apply_theme(False)
+        self._flash_until = 0.0
+        self._apply_theme("normal")
 
         if ok:
             self.info_label.config(text=f"Uploaded ({info[:24]})", fg="#10b981")
